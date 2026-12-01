@@ -145,16 +145,26 @@ interface UiFrame {
   const outbox: string[] = [];
   let retry = 0;
   let stopped = false;
-  // A drop that heals within a moment (sidecar restart, a late first connect) isn't worth a banner.
-  const BANNER_GRACE_MS = 3000;
+  // A drop that heals within a moment (sidecar restart, a late first connect,
+  // the reload below) isn't worth a banner.
+  const BANNER_GRACE_MS = 10000;
   let disconnectBanner: ReturnType<typeof setTimeout> | undefined;
 
   // A socket can die without onclose ever firing (the webview suspended, the
   // network stack reset). Probe it; if nothing comes back, drop it and reconnect.
   let lastHeard = Date.now();
   let pingSentAt = 0;
+  // Liveness is judged in watchdog ticks the page actually ran, never in wall
+  // time: a page frozen by sleep, App Nap or WebKit's background throttling
+  // wakes with a ping outstanding and minutes "elapsed", while the pong is
+  // still in flight. Wall time there killed healthy sockets.
+  const TICK_MS = 5000;
+  const DEAD_AFTER_TICKS = 4; // 20s of running time with no reply
+  let missedTicks = 0;
+  let lastTick = Date.now();
   const ping = (): void => {
     pingSentAt = Date.now();
+    missedTicks = 0;
     socket?.send('{"t":"ping"}');
   };
   let downSince: number | undefined;
@@ -182,9 +192,13 @@ interface UiFrame {
   };
   setInterval(() => {
     if (stopped) return;
-    // Last resort: reconnecting from inside this page hasn't worked for 30s, so
-    // start the page over (a fresh socket and timers). At most once a minute.
-    if (!open && downSince && Date.now() - downSince > 30000) {
+    const now = Date.now();
+    const late = now - lastTick > TICK_MS * 2;
+    lastTick = now;
+    // Reconnecting from inside this page hasn't worked for 4s (in the app's
+    // logs it rarely does once a socket has been dropped), so start the page
+    // over: a fresh socket and timers. At most once a minute.
+    if (!open && downSince && !late && Date.now() - downSince > 4000) {
       try {
         const last = Number(sessionStorage.getItem('wgpt.bridge.reloadAt') ?? 0);
         if (Date.now() - last > 60000) {
@@ -197,13 +211,13 @@ interface UiFrame {
       }
     }
     if (open && socket && socket.readyState === WebSocket.OPEN) {
-      // Judge only a ping that went unanswered. Silence since the last tick is
-      // not death: WebKit throttles timers in a background window, so a tick
-      // can land minutes late on a healthy socket that simply had nothing to say.
-      if (pingSentAt > lastHeard && Date.now() - pingSentAt > 20000) revive('no reply to ping for 20s');
-      else if (pingSentAt <= lastHeard) ping();
+      // Judge only a ping that went unanswered on on-time ticks. A late tick
+      // means this page was frozen (sleep, background throttling): its pong may
+      // still be in flight, so ask again rather than judge.
+      if (late || pingSentAt <= lastHeard) ping();
+      else if (++missedTicks >= DEAD_AFTER_TICKS) revive(`no reply to ping for ${DEAD_AFTER_TICKS} ticks`);
     }
-  }, 10000);
+  }, TICK_MS);
   const wake = () => {
     if (document.visibilityState === 'hidden') return;
     if (!open || !socket || socket.readyState !== WebSocket.OPEN) revive('page woke with no live socket');
@@ -225,7 +239,23 @@ interface UiFrame {
       return;
     }
     socket = new WebSocket(`${wsBase}?t=${encodeURIComponent(token)}&view=${encodeURIComponent(viewType)}`);
+    // An attempt can stall in CONNECTING, or fail, without onclose ever
+    // firing, and then nothing retries it. The sidecar is local: not open
+    // after 4s is a dead attempt, not a slow network. Detach it and retry here.
+    const attempt = socket;
+    const openTimeout = setTimeout(() => {
+      if (stopped || socket !== attempt || attempt.readyState === WebSocket.OPEN) return;
+      clearTimeout(retryTimer);
+      attempt.onopen = attempt.onmessage = attempt.onclose = null;
+      try {
+        attempt.close();
+      } catch {
+        /* already gone */
+      }
+      connect();
+    }, 4000);
     socket.onopen = () => {
+      clearTimeout(openTimeout);
       open = true;
       retry = 0;
       lastHeard = Date.now();
